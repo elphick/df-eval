@@ -210,3 +210,124 @@ def test_engine_apply_operations_does_not_mutate_input(operation, data):
 
     pd.testing.assert_frame_equal(df, original)
     assert "output" in result.columns
+
+
+def test_lookup_key_is_function_output():
+    engine = Engine()
+
+    def make_category(df_slice):
+        return pd.Series(
+            ["a" if value > 1 else "b" for value in df_slice["value"]],
+            index=df_slice.index,
+        )
+
+    engine.register_pipeline_function("make_category", make_category)
+    df = pd.DataFrame({"value": [1, 2]})
+    operations = {
+        "mycat_num": {
+            "kind": "lookup",
+            "lookup": {
+                "mapping": {"a": 10, "b": 20},
+                "key": "mycat",
+            },
+        },
+        "mycat": {
+            "kind": "function",
+            "function": {
+                "name": "make_category",
+                "inputs": ["value"],
+                "outputs": ["mycat"],
+            },
+        },
+    }
+
+    result = engine.apply_operations(df, operations)
+
+    assert list(result["mycat"]) == ["b", "a"]
+    assert list(result["mycat_num"]) == [20, 10]
+
+
+def test_function_input_is_lookup_output():
+    engine = Engine()
+
+    def double_category(df_slice):
+        return df_slice["category_num"] * 2
+
+    engine.register_pipeline_function("double_category", double_category)
+    df = pd.DataFrame({"category": ["a", "b"]})
+    operations = {
+        "score": {
+            "kind": "function",
+            "function": {
+                "name": "double_category",
+                "inputs": ["category_num"],
+                "outputs": ["score"],
+            },
+        },
+        "category_num": {
+            "kind": "lookup",
+            "lookup": {
+                "mapping": {"a": 10, "b": 20},
+                "key": "category",
+            },
+        },
+    }
+
+    result = engine.apply_operations(df, operations)
+
+    assert list(result["score"]) == [20, 40]
+
+
+def test_mixed_function_lookup_expr_chain():
+    engine = Engine()
+
+    def make_key(df_slice):
+        return df_slice["value"] + 1
+
+    engine.register_pipeline_function("make_key", make_key)
+    df = pd.DataFrame({"value": [1, 2]})
+    operations = {
+        "final": {
+            "kind": "expr",
+            "expr": "looked_up * 10",
+        },
+        "looked_up": {
+            "kind": "lookup",
+            "lookup": {
+                "mapping": {2: 100, 3: 200},
+                "key": "key",
+            },
+        },
+        "key": {
+            "kind": "function",
+            "function": {
+                "name": "make_key",
+                "inputs": ["value"],
+                "outputs": ["key"],
+            },
+        },
+    }
+
+    result = engine.apply_operations(df, operations)
+
+    assert list(result["key"]) == [2, 3]
+    assert list(result["looked_up"]) == [100, 200]
+    assert list(result["final"]) == [1000, 2000]
+
+
+def test_apply_schema_delegates_to_expr_operations():
+    engine = Engine()
+    df = pd.DataFrame({"a": [1, 2, 3]})
+    schema = {
+        "b": "a * 2",
+        "c": {"expr": "b + 10", "decimals": 1},
+    }
+    operations = {
+        "b": {"kind": "expr", "expr": "a * 2", "decimals": None},
+        "c": {"kind": "expr", "expr": "b + 10", "decimals": 1},
+    }
+
+    schema_result = engine.apply_schema(df, schema)
+    operation_result = engine.apply_operations(df, operations)
+
+    pd.testing.assert_frame_equal(schema_result, operation_result)
