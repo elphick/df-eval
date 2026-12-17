@@ -40,6 +40,37 @@ When you define derived columns that depend on other derived columns, df-eval au
 
 The engine builds a dependency graph and uses topological sorting to ensure columns are computed in the right order.
 
+Unified Operation Dependencies
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Expression, lookup, and pipeline-function operations are also ordered by one
+dependency graph. An expression depends on the columns it references, a lookup
+depends on its key column, and a pipeline function depends on its declared
+input columns:
+
+.. code-block:: python
+
+   operations = {
+       "mycat_num": {
+           "kind": "lookup",
+           "lookup": {"mapping": {"a": 10, "b": 20}, "key": "mycat"},
+       },
+       "mycat": {
+           "kind": "function",
+           "function": {
+               "name": "make_category",
+               "inputs": ["value"],
+               "outputs": ["mycat"],
+           },
+       },
+   }
+
+   result = engine.apply_operations(df, operations)
+
+The function runs before the lookup because ``mycat_num`` depends on the
+``mycat`` column produced by the function. `apply_schema` is expr-only and
+delegates to the same operation dependency resolution.
+
 Cycle Detection
 ^^^^^^^^^^^^^^^
 

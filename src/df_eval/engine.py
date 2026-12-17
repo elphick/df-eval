@@ -172,8 +172,9 @@ class Engine:
         """
         Apply a schema of derived columns to a DataFrame with topological ordering.
         
-        This method automatically handles dependencies between columns and
-        detects cycles in the dependency graph.
+        This is a convenience wrapper for expr-only operations and delegates to
+        :meth:`apply_operations`, sharing dependency resolution, rounding,
+        dtype casting, provenance, and cycle detection.
         
         Args:
             df: The input DataFrame.
@@ -187,47 +188,21 @@ class Engine:
         Raises:
             CycleDetectedError: If a cycle is detected in dependencies.
         """
-        result = df.copy()
-        dtypes = dtypes or {}
-        
-        # Track provenance if enabled
-        if self._track_provenance:
-            if 'df_eval_provenance' not in result.attrs:
-                result.attrs['df_eval_provenance'] = {}
-        
-        # Convert all to Expression objects and build dependency graph
-        expr_objects: Dict[str, Expression] = {}
-        rounding: Dict[str, int] = {}
+        operations: Dict[str, Dict[str, Any]] = {}
         for col_name, expr in schema.items():
             normalized_expr, decimals = self._normalize_schema_entry(col_name, expr)
             if isinstance(normalized_expr, str):
-                expr_objects[col_name] = Expression(normalized_expr)
+                expr_value = normalized_expr
             else:
-                expr_objects[col_name] = normalized_expr
-            if decimals is not None:
-                rounding[col_name] = decimals
-
-        # Perform topological sort
-        ordered_cols = self._topological_sort(expr_objects, set(result.columns))
-        
-        # Evaluate in dependency order
-        for col_name in ordered_cols:
-            expr_obj = expr_objects[col_name]
-            dtype = dtypes.get(col_name)
-            value = self.evaluate(result, expr_obj)
-            value = self._apply_rounding_if_requested(value, rounding.get(col_name))
-            if dtype is not None and isinstance(value, pd.Series):
-                value = value.astype(dtype)
-            result[col_name] = value
-
-            # Track provenance
-            if self._track_provenance:
-                result.attrs['df_eval_provenance'][col_name] = {
-                    'expression': expr_obj.expr_str,
-                    'dependencies': list(expr_obj.dependencies)
-                }
-        
-        return result
+                expr_value = normalized_expr.expr_str
+            operations[col_name] = {
+                "kind": "expr",
+                "expr": expr_value,
+                "lookup": None,
+                "function": None,
+                "decimals": decimals,
+            }
+        return self.apply_operations(df, operations, dtypes=dtypes)
 
     def apply_operations(
         self,
@@ -249,54 +224,69 @@ class Engine:
 
         This is intended to be used by higher-level integrations such as the
         Pandera helpers, which translate column metadata into this structure.
+        Expressions, lookups, and functions are resolved in one dependency-aware
+        topological order; operation kinds do not impose a fixed execution phase.
         """
-        result = df
+        result = df.copy()
         dtypes = dtypes or {}
 
-        # Build Expression objects only for expr-kind operations so we can
-        # reuse the existing dependency analysis and topological sort.
+        if self._track_provenance:
+            if 'df_eval_provenance' not in result.attrs:
+                result.attrs['df_eval_provenance'] = {}
+
         expr_objects: Dict[str, Expression] = {}
         for col_name, op in operations.items():
             if op.get("kind") == "expr":
                 expr_str = op.get("expr")
                 expr_objects[col_name] = Expression(expr_str)
 
-        # Compute a dependency-aware ordering for *all* operation outputs by
-        # treating expr outputs as derived columns that must respect their
-        # dependencies (which may include lookup/function outputs).
-        # We start from the union of the current columns and all operation
-        # output columns so that the topological sort includes all expr nodes.
-        existing_cols = set(result.columns)
-        all_cols = existing_cols.union(expr_objects.keys())
-        ordered_expr_cols = self._topological_sort(expr_objects, existing_cols)
+        # Map every operation-produced column to the operation that produces it.
+        # This lets a function with multiple outputs become a dependency for
+        # downstream expressions or lookups.
+        output_owner: Dict[str, str] = {}
+        for col_name, op in operations.items():
+            kind = op.get("kind")
+            if kind == "function":
+                func_spec = op.get("function") or {}
+                output_owner[col_name] = col_name
+                outputs = func_spec.get("outputs")
+                if outputs:
+                    for output in outputs:
+                        output_owner[output] = col_name
+            else:
+                output_owner[col_name] = col_name
 
-        # Start with a stable order: first any non-expr operations in the
-        # dictionary order, then expr operations in dependency order.
-        ordered_ops: list[str] = []
+        def resolve_dependency(dep: str) -> Optional[str]:
+            return output_owner.get(dep)
 
-        # 1) Apply all lookup operations first so that any resolved columns
-        #    (e.g. "price") are available to subsequent expressions and
-        #    functions regardless of dictionary ordering.
-        for name, spec in operations.items():
-            if spec.get("kind") == "lookup":
-                ordered_ops.append(name)
+        deps: Dict[str, Set[str]] = {}
+        for col_name, op in operations.items():
+            kind = op.get("kind")
+            operation_deps: Set[str] = set()
 
-        # 2) Apply expr operations in dependency order. These may consume
-        #    lookup-generated or original columns and produce intermediate
-        #    columns (e.g. "line_total") that functions can depend on.
-        for col in ordered_expr_cols:
-            if col in operations:
-                ordered_ops.append(col)
+            if kind == "expr":
+                for dep in expr_objects[col_name].dependencies:
+                    owner = resolve_dependency(dep)
+                    if owner is not None:
+                        operation_deps.add(owner)
+            elif kind == "lookup":
+                lookup_spec = op.get("lookup") or {}
+                key = lookup_spec.get("key")
+                if isinstance(key, str):
+                    owner = resolve_dependency(key)
+                    if owner is not None:
+                        operation_deps.add(owner)
+            elif kind == "function":
+                func_spec = op.get("function") or {}
+                for input_col in func_spec.get("inputs") or []:
+                    owner = resolve_dependency(input_col)
+                    if owner is not None:
+                        operation_deps.add(owner)
 
-        # 3) Finally, apply function operations. Functions can depend on
-        #    both expr outputs and lookup-generated columns.
-        for name, spec in operations.items():
-            if spec.get("kind") == "function":
-                ordered_ops.append(name)
+            deps[col_name] = operation_deps
 
-        # Apply operations in the computed order. Lookups and functions
-        # materialize their columns on ``result``, which may then be consumed
-        # by later expr operations or pipeline functions.
+        ordered_ops = self._topological_sort(deps, set(result.columns))
+
         for col_name in ordered_ops:
             op = operations[col_name]
             kind = op.get("kind")
@@ -305,7 +295,15 @@ class Engine:
                 lookup_spec = op.get("lookup") or {}
                 series = self._apply_lookup_operation(result, lookup_spec)
                 series = self._apply_rounding_if_requested(series, op.get("decimals"))
+                dtype = dtypes.get(col_name)
+                if dtype is not None and isinstance(series, pd.Series):
+                    series = series.astype(dtype)
                 result = result.assign(**{col_name: series})
+                if self._track_provenance:
+                    result.attrs['df_eval_provenance'][col_name] = {
+                        'expression': None,
+                        'dependencies': [lookup_spec.get("key")],
+                    }
 
             elif kind == "function":
                 func_spec = op.get("function") or {}
@@ -325,6 +323,16 @@ class Engine:
                             )
                         }
                     )
+                dtype = dtypes.get(col_name)
+                if dtype is not None and col_name in result.columns:
+                    result = result.assign(
+                        **{col_name: result[col_name].astype(dtype)}
+                    )
+                if self._track_provenance:
+                    result.attrs['df_eval_provenance'][col_name] = {
+                        'expression': func_spec.get("name"),
+                        'dependencies': list(func_spec.get("inputs") or []),
+                    }
 
             elif kind == "expr":
                 expr_obj = expr_objects[col_name]
@@ -334,6 +342,11 @@ class Engine:
                 if dtype is not None and isinstance(value, pd.Series):
                     value = value.astype(dtype)
                 result = result.assign(**{col_name: value})
+                if self._track_provenance:
+                    result.attrs['df_eval_provenance'][col_name] = {
+                        'expression': expr_obj.expr_str,
+                        'dependencies': list(expr_obj.dependencies),
+                    }
 
         return result
 
@@ -618,14 +631,15 @@ class Engine:
 
     def _topological_sort(
         self,
-        expressions: Dict[str, Expression],
+        expressions: Dict[str, Expression] | Dict[str, Set[str]],
         existing_cols: Set[str]
     ) -> List[str]:
         """
-        Perform topological sort on expressions based on dependencies.
+        Perform topological sort on derived columns based on dependencies.
         
         Args:
-            expressions: Dictionary of column names to Expression objects.
+            expressions: Dictionary of column names to Expression objects or
+                direct dependency sets.
             existing_cols: Set of existing column names in the DataFrame.
             
         Returns:
@@ -647,7 +661,10 @@ class Engine:
         # Build graph: for each column, record what it depends on
         for col_name, expr in expressions.items():
             # Only consider dependencies on other derived columns
-            deps = expr.dependencies & expressions.keys()
+            if isinstance(expr, Expression):
+                deps = expr.dependencies & expressions.keys()
+            else:
+                deps = expr & expressions.keys()
             graph[col_name] = deps
             # This column has incoming edges from each dependency
             in_degree[col_name] = len(deps)
